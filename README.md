@@ -35,6 +35,9 @@ entirely on your own computer: no account, no cloud service, and nothing sent an
   years at any time.
 - **Deadline tracking.** Counts down to the two monthly deadlines in Pacific time, as the organisers
   set them. Months turn magenta as a deadline approaches and pink once it has passed.
+- **Dates recorded for you.** The day a month was planned and the day each photo went in are
+  stamped automatically, and can be corrected afterwards. A corrected date re-scores the month
+  and is marked with a ⚠.
 - **Bonus rules enforced.** One bonus per month, each category only once, six at most. Categories
   already taken are greyed out, with the month that used them.
 - **Photos.** Drag images in, pick them with a file browser, or paste with `Ctrl+V`. Double Up!, Just
@@ -115,12 +118,22 @@ Removing a year deletes its months and photos, after asking you to confirm.
 
 ### A month
 - **The plan:** unit name, game system or army, unit type, and status (*Planned*, *In progress*,
-  *Complete*, *Missed*, *Skipped*).
+  *Complete*, *Missed*, *Skipped*). **Planned on** fills itself in the first time you give the
+  month a unit, whether typed in or planned from the backlog.
 - **Bonus entry:** pick a category. Anything you can't choose is greyed out and says why. Tick
   **Bonus earned** once you've met its requirements and submitted it.
 - **Photos:** a *Before* box (unpainted, primed or basecoated) and an *After* box (finished). Drag
   images in, use **Add…**, or click a box and paste with `Ctrl+V`. Hover a photo to view, save or
   delete it.
+- **Submitted to the challenge:** the day each photo went to the organisers. *Unpainted photo
+  sent* is filled in when you upload a Before photo; *Finished photo sent* when you upload an After
+  photo or mark the month *Complete*, and recording it marks the month *Complete*. Each says
+  whether it was on time or how many days late. These dates, not the clock, decide the month's
+  score: a finished date in the future means the entry isn't earned until that day.
+- **Correcting a date:** the tracker records when you told it, not when you actually sent the
+  photo, so fix any date with the picker, **Today** or **Clear**. A date that no longer matches
+  what the tracker recorded gets a ⚠ next to its label. Hover it (or use a screen reader) for the
+  original date, and use **Revert** to put it back.
 - **Notes:** free text, saved as you type.
 - **Name card:** the button in the header shows the unit name and today's date for your photos.
 - Use **‹ ›** at the bottom to step between months.
@@ -134,7 +147,8 @@ Add the units waiting on your shelf. **Plan into…** copies one onto a month an
 
 ### Stats
 Your entries toward the maximum of 18, months completed, streak, photo count, and a
-month-by-month table.
+month-by-month table with each month's planned and submitted dates. Any date changed by hand
+shows a ⚠ there too.
 
 ### Data
 Where your data is stored, backup and restore, your challenge years, and **Erase all data**.
@@ -238,6 +252,12 @@ Run `python server.py --no-browser` and open the address it prints.
 Refresh the page. Each time it loads, it drops any photo whose file no longer exists. (Deleting
 photos from inside the tracker is tidier.)
 
+**A month I submitted on time says it's late, or isn't counted yet.**
+Its dates record when you uploaded the photos or marked it complete, not when you sent them to
+the organisers. Open the month and correct *Submitted to the challenge*. The month is re-scored on
+the new dates straight away, and the ⚠ shows the date was changed by hand. Months saved before
+the tracker recorded dates have none, and count exactly as they did until you fill them in.
+
 **"Open the tracker folder" does nothing on macOS or Linux.**
 That button is Windows-only. Open the folder in your file manager instead.
 
@@ -255,7 +275,9 @@ earlier years stay available from the year picker. If the rules change, the bonu
 constants live at the top of the script in `hobby-progress-challenge.html`.
 
 Data saved by an older version of the tracker, including `.hpcbackup.json` files, is upgraded
-automatically when it's opened or imported: the single challenge window becomes your first year.
+automatically when it's opened or imported: the single challenge window becomes your first year,
+and months saved before version 4 gain empty planned and submitted dates. Nothing is guessed
+from old data, so those months show no dates and no ⚠, and score exactly as they did before.
 
 ---
 
@@ -303,7 +325,7 @@ Only reachable from `127.0.0.1`.
 
 ```jsonc
 {
-  "version": 2,
+  "version": 4,
   "settings": {
     "years": [                                 // sorted by start; never overlapping
       { "id": "…", "start": "2026-10", "end": "2027-09" }
@@ -317,7 +339,13 @@ Only reachable from `127.0.0.1`.
       "bonusId": null, "bonusDone": false,     // bonusId matches an id in BONUSES
       "notes": "",
       "extras": [],                            // the second unit for Double Up! / Just Get It Done!
-      "completedAt": null
+      "completedAt": null,                     // ISO instant; the finished-photo date if recorded
+      "plannedAt": null,                       // "YYYY-MM-DD" Pacific - first time a unit was named
+      "submittedBefore": null,                 // "YYYY-MM-DD" Pacific - unpainted photo sent
+      "submittedAfter": null,                  // "YYYY-MM-DD" Pacific - finished photo sent
+      "plannedAtAuto": null,                   // what the tracker stamped for each date; a date
+      "submittedBeforeAuto": null,             // that differs from its *Auto twin (cleared included)
+      "submittedAfterAuto": null               // was edited by hand
     }
   },
   "photos": [
