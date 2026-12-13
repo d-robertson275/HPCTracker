@@ -270,6 +270,8 @@ Your data lives in `data.json` and `photos/`, separate from the app. To update:
    versions, or run `git pull` if you cloned it.
 3. Start it again.
 
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each update.
+
 **For a future year's challenge:** click **Add year** and pick its start and end months. Your
 earlier years stay available from the year picker. If the rules change, the bonus categories and
 constants live at the top of the script in `hobby-progress-challenge.html`.
