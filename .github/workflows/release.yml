@@ -1,0 +1,120 @@
+name: Test, package and release
+
+# Pull requests: run the tests only.
+# Push to main: test, then publish the next patch version as a GitHub Release.
+# Manual run (Actions tab -> Run workflow, on main): same, but you pick
+# whether the bump is patch, minor or major.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths-ignore:
+      - ".github/**"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version number to increase
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: read
+
+# One release at a time, so two quick merges can't both claim the same version.
+# If several merges queue up, GitHub keeps only the newest waiting run; that run
+# packages main as it stands, so nothing merged is left out of a release.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The README promises Python 3.8+, and Windows is where most people run it.
+          - { os: ubuntu-22.04, python: "3.8" }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: windows-latest, python: "3.13" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -t . -v
+
+  release:
+    name: Package and release
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # create the tag and the release
+      id-token: write       # sign the build provenance
+      attestations: write   # record the build provenance
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0    # the next version is worked out from existing tags
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Work out the next version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump || 'patch' }}
+        run: |
+          version="$(python scripts/release.py next-version --bump "$BUMP")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Next version: $version ($BUMP)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Zip timestamps come from the commit, so rebuilding it gives the same file.
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          python scripts/release.py package "$VERSION" --out dist
+          # The package must itself be runnable: unpack it and start the server from there.
+          unzip -q "dist/HPCTracker-v$VERSION.zip" -d "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP/unpacked/HPCTracker-v$VERSION"
+          test "$(cat VERSION)" = "$VERSION"
+          python server.py --no-browser --port 18787 &
+          server=$!
+          trap 'kill $server' EXIT
+          for _ in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:18787/api/ping && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18787/hobby-progress-challenge.html -o /dev/null
+
+      - name: Keep the package with this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: HPCTracker-v${{ steps.version.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.zip
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "Hobby Progress Challenge tracker v$VERSION" \
+            --generate-notes \
+            --latest
+          echo "Released [v$VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION)" >> "$GITHUB_STEP_SUMMARY"

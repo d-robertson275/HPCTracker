@@ -64,7 +64,10 @@ entirely on your own computer: no account, no cloud service, and nothing sent an
 
 Either:
 
-- Click **Code → Download ZIP** on this page and unzip it somewhere you'll keep it, for example
+- Download the latest `HPCTracker-vX.Y.Z.zip` from the
+  [Releases page](https://github.com/d-robertson275/HPCTracker/releases/latest) and unzip it
+  somewhere you'll keep it; or
+- click **Code → Download ZIP** on this page and unzip it somewhere you'll keep it, for example
   `Documents\HPCTracker`; or
 - clone it:
 
@@ -267,7 +270,8 @@ Your data lives in `data.json` and `photos/`, separate from the app. To update:
 
 1. Close the tracker.
 2. Replace `hobby-progress-challenge.html`, `server.py` and `Start Tracker.cmd` with the new
-   versions, or run `git pull` if you cloned it.
+   versions (the zip on the [Releases page](https://github.com/d-robertson275/HPCTracker/releases/latest)
+   has them), or run `git pull` if you cloned it.
 3. Start it again.
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each update.
@@ -293,6 +297,10 @@ HPCTracker/
 ├── server.py                       local helper: serves the page, saves data and photos
 ├── Start Tracker.cmd               Windows launcher for server.py
 ├── README.md
+├── CHANGELOG.md
+├── tests/                          unit tests (Python unittest)
+├── scripts/release.py              works out the next version and builds the release zip
+├── .github/workflows/release.yml   tests, then packages and publishes a release
 ├── .gitignore                      keeps users' data.json and photos/ out of git
 └── .gitattributes                  keeps Start Tracker.cmd on CRLF line endings
 ```
@@ -364,6 +372,32 @@ Only reachable from `127.0.0.1`.
   ]
 }
 ```
+
+### Running the tests
+
+```bash
+python -m unittest discover -s tests -t . -v
+```
+
+The tests use only the standard library. They cover `server.py` (file helpers and the local API,
+run against a temporary folder), the release script, and a few consistency checks on the app files.
+If Node.js is installed, one more test checks that the page's script parses.
+
+### Releases
+
+There's nothing to compile, so a release is a zip of the app. The workflow in
+`.github/workflows/release.yml` builds it:
+
+1. On every pull request it runs the tests (Ubuntu with Python 3.8 and 3.13, and Windows).
+2. When a change lands on `main`, and the tests pass, it works out the next version (one patch
+   step on from the highest `vX.Y.Z` tag; the first release is `v1.0.0`), builds
+   `HPCTracker-vX.Y.Z.zip` plus a `.sha256` checksum, starts the server from the unpacked zip as a
+   smoke test, records build provenance, and publishes a GitHub Release with the tag `vX.Y.Z`.
+3. For a minor or major bump, run the workflow by hand: **Actions → Test, package and release →
+   Run workflow**, on `main`, and choose the bump. The version lives only in the git tags and the
+   `VERSION` file inside the zip.
+
+To try the packaging locally: `python scripts/release.py package 0.0.0 --out dist`.
 
 ### Testing deadline logic
 
