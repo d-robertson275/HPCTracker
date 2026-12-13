@@ -115,7 +115,7 @@ main{padding:22px 20px 80px;max-width:1500px;margin:0 auto}
 
 .field{display:block;margin-bottom:12px}
 .field > span.lbl{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);margin-bottom:5px;font-weight:600}
-input[type=text],input[type=number],select,textarea{
+input[type=text],input[type=number],input[type=date],select,textarea{
   width:100%;background:var(--bg);border:1px solid var(--line2);border-radius:8px;
   padding:8px 10px;outline:none;
 }
@@ -123,9 +123,12 @@ input:focus,select:focus,textarea:focus{
   border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 28%,transparent);
 }
 input[type=checkbox]{accent-color:var(--accent)}
+input[type=date]{color-scheme:dark;width:auto;min-width:150px}
 textarea{resize:vertical;min-height:90px;line-height:1.6}
 select option:disabled{color:#5a6074}
 .hint{font-size:12px;color:var(--faint);margin-top:5px}
+.hint.warn{color:var(--warn-text)}
+.edited-flag{color:var(--warn-text);font-size:12px;cursor:help;margin-left:5px}
 
 .pill{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;
   padding:3px 9px;border-radius:20px;border:1px solid var(--line2);color:var(--muted);white-space:nowrap}
@@ -626,6 +629,16 @@ function ptDayNumber(d) {
   return Date.UTC(+p.slice(0, 4), +p.slice(5, 7) - 1, +p.slice(8, 10));
 }
 function daysBetween(a, b) { return Math.round((ptDayNumber(b) - ptDayNumber(a)) / 86400000); }
+
+/* Recorded dates are whole Pacific calendar days, "YYYY-MM-DD", so they compare as
+   strings and survive a change of the computer's own time zone. */
+const isYmd = s => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s);
+const ymdOf = d => new Intl.DateTimeFormat("en-CA",
+  { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+const todayYmd = () => ymdOf(now());
+/* Midday Pacific on a recorded day: safely inside that day for formatting and for
+   calendar-day arithmetic against the deadlines. */
+const submittedInstant = ymd => zonedToInstant(+ymd.slice(0, 4), +ymd.slice(5, 7), +ymd.slice(8, 10), 12, 0, 0, TZ);
 function humanUntil(deadline, ref) {
   const d = daysBetween(ref, deadline);
   if (d < 0)  return Math.abs(d) + (Math.abs(d) === 1 ? " day ago" : " days ago");
@@ -875,20 +888,41 @@ function blankMonth(key) {
     notes: "",
     extras: [],          // second unit for Double Up! / Just Get It Done!
     completedAt: null,
+    /* Calendar dates, "YYYY-MM-DD" in Pacific time. The tracker stamps them itself
+       and they can be corrected by hand. Each keeps a *Auto twin holding what was
+       stamped, so a hand edit can be shown and undone: a date that differs from its
+       twin (cleared included) has been edited. */
+    plannedAt: null,            // first time this month was given a unit
+    submittedBefore: null,      // the day the unpainted photo went to the organisers
+    submittedAfter: null,       // the day the finished photo went to the organisers
+    plannedAtAuto: null,
+    submittedBeforeAuto: null,
+    submittedAfterAuto: null,
   };
 }
+const DATE_FIELDS = ["plannedAt", "submittedBefore", "submittedAfter"];
 
 /* Months are keyed by calendar month ("2026-10") across every year. Years may
    not overlap, so each month, and every photo filed under it, belongs to
    exactly one year. normaliseState() fills in the months. */
 function blankState(settings) {
-  return { version: 2, settings: settings || {}, months: {}, photos: [], backlog: [] };
+  return { version: 4, settings: settings || {}, months: {}, photos: [], backlog: [] };
 }
 
 /* Bring a loaded (or freshly blank) document up to the current shape. Version 1
-   files had a single `settings.start`; that becomes the first entry in `years`. */
+   files had a single `settings.start`; that becomes the first entry in `years`.
+   Version 4 added the planned and submitted dates. Older months gain them empty:
+   nothing is guessed from `completedAt` or photo upload times, because that would
+   invent facts, and an empty date leaves a month scoring exactly as it did. */
 function normaliseState() {
   state.months  = state.months  || {};
+  for (const k of Object.keys(state.months)) {
+    const m = state.months[k] = Object.assign(blankMonth(k), state.months[k]);
+    for (const f of DATE_FIELDS) {
+      if (!isYmd(m[f])) m[f] = null;
+      if (!isYmd(m[f + "Auto"])) m[f + "Auto"] = null;
+    }
+  }
   state.photos  = state.photos  || [];
   state.backlog = state.backlog || [];
   const st = state.settings = state.settings || {};
@@ -902,7 +936,7 @@ function normaliseState() {
     const cur = currentKey();
     st.activeYear = (st.years.find(y => cur >= y.start && cur <= y.end) || st.years[st.years.length - 1]).id;
   }
-  state.version = 2;
+  state.version = 4;
   reconcileMonths();
 }
 
@@ -993,9 +1027,63 @@ function bonusUsage() {
 const claimedBonuses = () =>
   monthKeys().filter(k => state.months[k].bonusId && state.months[k].bonusDone);
 
+/* ---------- recorded dates --------------------------------------------------
+   The submitted dates, not the clock, decide how a finished month scores. */
+const SUBMISSION = {
+  before: { field: "submittedBefore", deadline: beforeDeadline, what: "unpainted" },
+  after:  { field: "submittedAfter",  deadline: afterDeadline,  what: "finished" },
+};
+
+/* How one photo's recorded date stands against its deadline, or null if no date
+   is recorded. `late` is in whole Pacific calendar days, 0 when on time. */
+function submissionState(key, phase) {
+  const spec = SUBMISSION[phase];
+  const ymd = state.months[key][spec.field];
+  if (!ymd) return null;
+  const due = spec.deadline(key);
+  return { ymd, due, late: Math.max(0, daysBetween(due, submittedInstant(ymd))),
+           future: ymd > todayYmd() };
+}
+const lateText = n => n + (n === 1 ? " day late" : " days late");
+
+/* A complete month earns its entry once its finished photo has been sent: a
+   finished date still in the future has not happened yet. A complete month with
+   no date (saved before dates existed, or cleared) counts as it always did. */
+const entryEarned = m => m.status === "complete" && !(m.submittedAfter && m.submittedAfter > todayYmd());
+
+/* Record a date the tracker noticed for itself. Never overwrites a date already on
+   file - the first time something happened is the fact worth keeping - and keeps the
+   stamped value so a later hand edit can be shown and undone. */
+function stampAuto(m, field, ymd) {
+  if (m[field]) return false;
+  m[field] = ymd || todayYmd();
+  m[field + "Auto"] = m[field];
+  return true;
+}
+const dateEdited = (m, field) => !!m[field + "Auto"] && m[field] !== m[field + "Auto"];
+const editedText = (m, field) => "Automatically recorded " + fmtDate(submittedInstant(m[field + "Auto"])) +
+  " — " + (m[field] ? "edited by hand" : "cleared by hand");
+/* A month counts as planned the first time it is given a unit name. */
+const notePlanned = m => !!(m.unit || "").trim() && stampAuto(m, "plannedAt");
+
+/* When a complete month was completed: the day its finished photo was sent if that
+   is recorded, otherwise whenever it was first marked complete. */
+const completionInstant = m => m.submittedAfter
+  ? submittedInstant(m.submittedAfter).toISOString()
+  : (m.completedAt || new Date().toISOString());
+
+/* The one way a recorded date changes by hand (and how a stamp is reconciled).
+   It never touches the *Auto twin: the mismatch is what records the edit.
+   Recording a finished photo makes the month complete. */
+function setSubmission(m, field, ymd) {
+  m[field] = isYmd(ymd) ? ymd : null;
+  if (field === "submittedAfter" && m.submittedAfter) m.status = "complete";
+  m.completedAt = m.status === "complete" ? completionInstant(m) : null;
+}
+
 function stats() {
   const keys = monthKeys();
-  const complete = keys.filter(k => state.months[k].status === "complete");
+  const complete = keys.filter(k => entryEarned(state.months[k]));
   const missed   = keys.filter(k => state.months[k].status === "missed");
   const claimed  = claimedBonuses();
   const baseEntries  = Math.min(complete.length, keys.length);
@@ -1004,14 +1092,14 @@ function stats() {
   // Longest run of completed months ending at the most recent completed one.
   let streak = 0, best = 0;
   for (const k of keys) {
-    if (state.months[k].status === "complete") { streak++; best = Math.max(best, streak); }
+    if (entryEarned(state.months[k])) { streak++; best = Math.max(best, streak); }
     else streak = 0;
   }
   let current = 0;
   for (let i = keys.length - 1; i >= 0; i--) {
-    const st = state.months[keys[i]].status;
-    if (st === "complete") current++;
-    else if (current > 0 || st === "missed") break;
+    const mi = state.months[keys[i]];
+    if (entryEarned(mi)) current++;
+    else if (current > 0 || mi.status === "missed") break;
   }
   return {
     complete: complete.length, missed: missed.length,
@@ -1026,15 +1114,25 @@ function stats() {
   };
 }
 
-/* Deadline state for a month, relative to "now". */
+/* Deadline state for a month, relative to "now". A recorded submission date is
+   preferred over the clock: it says when a photo actually went in. */
 function deadlineState(key) {
   const m  = state.months[key];
   const t  = now();
   const bd = beforeDeadline(key), ad = afterDeadline(key);
-  const hasBefore = photosFor(key, "main", "before").length > 0;
-  const hasAfter  = photosFor(key, "main", "after").length > 0;
+  const sentBefore = submissionState(key, "before"), sentAfter = submissionState(key, "after");
+  const hasBefore = (!!sentBefore && !sentBefore.future) || photosFor(key, "main", "before").length > 0;
+  const hasAfter  = (!!sentAfter && !sentAfter.future)   || photosFor(key, "main", "after").length > 0;
 
-  if (m.status === "complete") return { tone: "ok",     text: "Complete", done: true };
+  if (m.status === "complete") {
+    if (sentAfter && sentAfter.future)
+      return { tone: "", text: "Submitting " + fmtDate(submittedInstant(sentAfter.ymd)) };
+    if (sentAfter && sentAfter.late)
+      return { tone: "warn", text: "Complete · " + lateText(sentAfter.late), done: true };
+    if (sentBefore && sentBefore.late)
+      return { tone: "warn", text: "Complete · before photo " + lateText(sentBefore.late), done: true };
+    return { tone: "ok", text: sentAfter ? "Complete · on time" : "Complete", done: true };
+  }
   if (m.status === "skipped")  return { tone: "",       text: "Skipped",  done: true };
   if (m.status === "missed")   return { tone: "danger", text: "Missed" };
 
@@ -1149,6 +1247,18 @@ async function addPhotos(files, monthKey, group, phase) {
       store.delBlob(thumb).catch(() => {});
       toast("Could not add " + (file.name || "image") + ": " + (e.message || e.name), "bad");
     }
+  }
+  /* Every drag, paste and Add… comes through here, so this is where the unit's own
+     before/after photo records the day it was sent. Bonus and second-unit photos
+     have no submission date of their own. */
+  const sub = group === "main" && SUBMISSION[phase];
+  if (added && sub) {
+    const m = state.months[monthKey];
+    const wasStatus = m.status, wasDate = m[sub.field];
+    stampAuto(m, sub.field);
+    setSubmission(m, sub.field, m[sub.field]);   // a finished photo completes the month
+    if ((m.status !== wasStatus || m[sub.field] !== wasDate) && openMonthKey === monthKey)
+      refreshMonthDialog();                      // show the new date and status
   }
   if (added) { save(); toast(added + (added === 1 ? " photo added" : " photos added"), "ok"); }
   return added;
@@ -1354,6 +1464,20 @@ function renderStatsTable() {
     const bonus = m.bonusId ? BONUS_BY_ID[m.bonusId] : null;
     const before = photosFor(key, "main", "before").length;
     const after  = photosFor(key, "main", "after").length;
+    /* A recorded date, how it stands against its deadline, and a ⚠ if it was
+       changed by hand, so an edited month shows without opening it. */
+    const flag = field => dateEdited(m, field)
+      ? el("span", { class: "edited-flag", text: "⚠", role: "img",
+                     title: editedText(m, field), "aria-label": editedText(m, field) }) : null;
+    const sent = (field, phase) => {
+      const ymd = m[field];
+      if (!ymd) return el("td", { class: "dim" }, "—", flag(field));
+      const sub = phase ? submissionState(key, phase) : null;
+      return el("td", { style: "white-space:nowrap" },
+        fmtDate(submittedInstant(ymd)), flag(field),
+        sub ? el("div", { class: "dim", style: "font-size:11px",
+                          text: sub.future ? "not sent yet" : sub.late ? lateText(sub.late) : "on time" }) : null);
+    };
     return el("tr", null,
       el("td", null, el("strong", { text: monthLabelLong(key) }),
         el("div", { class: "dim", style: "font-size:11px", text: "Month " + (i + 1) })),
@@ -1363,13 +1487,15 @@ function renderStatsTable() {
       el("td", null, bonus ? el("span", { class: "pill " + (m.bonusDone ? "ok" : "accent"),
                                           text: (m.bonusDone ? "✓ " : "") + bonus.name })
                            : el("span", { class: "dim", text: "—" })),
-      el("td", { class: "dim", text: before + " / " + after }));
+      el("td", { class: "dim", text: before + " / " + after }),
+      sent("plannedAt"), sent("submittedBefore", "before"), sent("submittedAfter", "after"));
   });
   $("#statsTable").replaceChildren(el("div", { class: "tbl-wrap" },
     el("table", { class: "tbl" },
       el("thead", null, el("tr", null,
         el("th", { text: "Month" }), el("th", { text: "Unit" }), el("th", { text: "System" }),
-        el("th", { text: "Status" }), el("th", { text: "Bonus" }), el("th", { text: "Before / after" }))),
+        el("th", { text: "Status" }), el("th", { text: "Bonus" }), el("th", { text: "Before / after" }),
+        el("th", { text: "Planned" }), el("th", { text: "Unpainted sent" }), el("th", { text: "Finished sent" }))),
       el("tbody", null, ...rows))));
 }
 
@@ -1678,7 +1804,6 @@ function buildMonthDialog() {
   const used = bonusUsage();
   const s = stats();
   const bonus = m.bonusId ? BONUS_BY_ID[m.bonusId] : null;
-  const dl = deadlineState(key);
 
   const touch = () => { save(); render(); };
 
@@ -1715,15 +1840,69 @@ function buildMonthDialog() {
     ...STATUSES.map(st => el("option", { value: st.id, text: st.label, selected: m.status === st.id })));
   statusSelect.addEventListener("change", () => {
     m.status = statusSelect.value;
-    m.completedAt = m.status === "complete" ? (m.completedAt || new Date().toISOString()) : null;
+    // Finished with no photo uploaded here: today is the best guess, and editable.
+    if (m.status === "complete") stampAuto(m, "submittedAfter");
+    m.completedAt = m.status === "complete" ? completionInstant(m) : null;
     touch(); buildMonthDialog();
   });
 
+  /* Parts of the dialog that follow the recorded dates are repainted in place, so
+     typing a unit name or a date never loses the caret to a rebuild. */
+  const live = [];
+  const refreshLive = () => live.forEach(f => f());
+  const headPill = el("span");
+  live.push(() => { const d = deadlineState(key); headPill.className = "pill " + d.tone; headPill.textContent = d.text; });
+  live.push(() => { statusSelect.value = m.status; });
+
   const bind = (node, field, obj) => {
     node.value = (obj || m)[field] || "";
-    node.addEventListener("input", () => { (obj || m)[field] = node.value; save(); });
+    node.addEventListener("input", () => {
+      (obj || m)[field] = node.value;
+      // The month's own unit, not a second unit's, is what makes it planned.
+      if (!obj && field === "unit" && notePlanned(m)) refreshLive();
+      save();
+    });
     node.addEventListener("change", () => render());
     return node;
+  };
+
+  /* A recorded date: Today / Clear / Revert, a ⚠ when it no longer matches what the
+     tracker stamped, and a note on how it stands against its deadline (if any). */
+  const dateField = (label, field, opts) => {
+    const { phase, note } = opts || {};
+    const input = el("input", { type: "date" });
+    const flag  = el("span", { class: "edited-flag", text: "⚠", role: "img" });
+    const hint  = el("p", { class: "hint", style: "margin:5px 0 0" });
+    const apply = v => { setSubmission(m, field, v); touch(); refreshLive(); };
+    // Typing a year fires "change" on every digit; wait until it is a real one.
+    input.addEventListener("change", () => { if (!input.value || input.value >= "1900") apply(input.value); });
+    const today  = el("button", { class: "btn sm ghost", text: "Today", onclick: () => apply(todayYmd()) });
+    const clear  = el("button", { class: "btn sm ghost", text: "Clear", onclick: () => apply(null) });
+    const revert = el("button", { class: "btn sm ghost", text: "Revert",
+                                  onclick: () => apply(m[field + "Auto"]) });
+    const paint = () => {
+      if (document.activeElement !== input) input.value = m[field] || "";
+      const edited = dateEdited(m, field);
+      flag.hidden = !edited;
+      flag.title = edited ? editedText(m, field) : "";
+      flag.setAttribute("aria-label", edited ? editedText(m, field) : "");
+      clear.disabled = !m[field];
+      revert.disabled = !edited;
+      revert.title = edited ? "Go back to " + fmtDate(submittedInstant(m[field + "Auto"])) : "Nothing to revert";
+      const sub = phase ? submissionState(key, phase) : null;
+      hint.className = "hint" + (sub && (sub.late || sub.future) ? " warn" : "");
+      hint.textContent =
+          !phase ? (m[field] ? "" : "Not recorded. ") + note
+        : !sub   ? "Not recorded yet. Due by " + fmtDate(SUBMISSION[phase].deadline(key)) + "."
+        : sub.future ? "Not sent yet: counts from " + fmtDate(submittedInstant(sub.ymd)) + "."
+        : sub.late ? lateText(sub.late) + " (due " + fmtDate(sub.due) + ")."
+        : "On time (due " + fmtDate(sub.due) + ").";
+    };
+    live.push(paint);
+    return el("div", { class: "field" },
+      el("span", { class: "lbl" }, label, flag),
+      el("div", { class: "row", style: "gap:6px" }, input, today, clear, revert),
+      hint);
   };
 
   /* --- photo sections depend on which bonus is selected --- */
@@ -1785,7 +1964,7 @@ function buildMonthDialog() {
   dlg.replaceChildren(
     el("div", { class: "dlg-head" },
       el("h3", { text: monthLabelLong(key) }),
-      el("span", { class: "pill " + dl.tone, text: dl.text }),
+      headPill,
       el("span", { class: "spacer" }),
       el("button", { class: "btn sm ghost", text: "Name card", onclick: () => showNameCard(key) }),
       el("button", { class: "btn sm", text: "Close", onclick: () => { openMonthKey = null; dlg.close(); } })),
@@ -1800,7 +1979,9 @@ function buildMonthDialog() {
             bind(el("input", { type: "text", placeholder: "e.g. Warhammer 40,000 — Dark Angels" }), "system")),
           el("label", { class: "field" }, el("span", { class: "lbl", text: "Unit type" }),
             bind(el("input", { type: "text", placeholder: "e.g. Battleline, Vehicle, Character" }), "unitType")),
-          el("label", { class: "field" }, el("span", { class: "lbl", text: "Status" }), statusSelect))),
+          el("label", { class: "field" }, el("span", { class: "lbl", text: "Status" }), statusSelect),
+          dateField("Planned on", "plannedAt",
+                    { note: "Recorded automatically when the plan was first filled in." }))),
 
       el("div", { class: "fieldset" },
         el("h4", { text: "Bonus entry" }),
@@ -1814,6 +1995,16 @@ function buildMonthDialog() {
           : null),
 
       ...photoSections,
+
+      el("div", { class: "fieldset" },
+        el("h4", { text: "Submitted to the challenge" }),
+        el("p", { class: "hint", style: "margin:-4px 0 12px",
+                  text: "The day each photo went to the organisers. They are filled in when each photo is " +
+                        "uploaded here (and the finished one when the month is marked Complete). If you " +
+                        "sent it on a different day, correct it: the month is scored on these dates." }),
+        el("div", { class: "grid2" },
+          dateField("Unpainted photo sent", "submittedBefore", { phase: "before" }),
+          dateField("Finished photo sent", "submittedAfter", { phase: "after" }))),
 
       el("div", { class: "fieldset" },
         el("h4", { text: "Notes" }),
@@ -1844,6 +2035,7 @@ function buildMonthDialog() {
                      onclick: () => openMonth(addMonths(key, 1)) }),
       el("button", { class: "btn primary", text: "Done", onclick: () => { openMonthKey = null; dlg.close(); } })));
 
+  refreshLive();
   const body = dlg.querySelector(".dlg-body");
   if (body && priorScroll) body.scrollTop = priorScroll;
 }
@@ -1954,6 +2146,7 @@ function planBacklogItem(item) {
           return el("button", { class: "btn", style: "flex-direction:column;align-items:flex-start;text-align:left;padding:10px",
             onclick: () => {
               m.unit = item.unit; m.system = item.system; m.unitType = item.unitType;
+              notePlanned(m);
               if (item.notes && !m.notes) m.notes = item.notes;
               item.state = "planned";
               save(); dlg.close(); setView("board"); openMonth(k);
